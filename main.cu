@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <string>
 #include <vector>
 
 #define CHECK_CUDA(call)                                                        \
@@ -18,7 +19,7 @@
         }                                                                       \
     } while (0)
 
-void attn_layout_transform_forward(
+void attn_layout_transform_naive_forward(
     const float* d_packed_qkv,
     float* d_q,
     float* d_k,
@@ -30,10 +31,37 @@ void attn_layout_transform_forward(
     int head_dim,
     cudaStream_t stream);
 
+void attn_layout_transform_float4_forward(
+    const float* d_packed_qkv,
+    float* d_q,
+    float* d_k,
+    float* d_v,
+    int batch_size,
+    int seq_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    cudaStream_t stream);
+
+using AttnLayoutForwardFunc = void (*)(
+    const float*,
+    float*,
+    float*,
+    float*,
+    int,
+    int,
+    int,
+    int,
+    int,
+    cudaStream_t);
+
 struct BenchmarkResult {
     float avg_ms;
     double logical_bandwidth_gbs;
-    float max_abs_error;
+    float q_error;
+    float k_error;
+    float v_error;
+    float max_error;
 };
 
 static void print_usage(const char* program) {
@@ -81,7 +109,7 @@ static size_t get_bshd_index(
          d);
 }
 
-static float max_abs_error(
+static float compute_max_abs_error(
     const std::vector<float>& output,
     const std::vector<float>& reference) {
 
@@ -96,11 +124,146 @@ static float max_abs_error(
     return max_error;
 }
 
+static BenchmarkResult benchmark_kernel(
+    AttnLayoutForwardFunc forward_func,
+    const float* d_packed_qkv,
+    float* d_q,
+    float* d_k,
+    float* d_v,
+    int batch_size,
+    int seq_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    size_t packed_qkv_bytes,
+    size_t q_bytes,
+    size_t kv_bytes,
+    const std::vector<float>& h_q_reference,
+    const std::vector<float>& h_k_reference,
+    const std::vector<float>& h_v_reference,
+    std::vector<float>& h_q_output,
+    std::vector<float>& h_k_output,
+    std::vector<float>& h_v_output) {
+
+    constexpr int WARMUP_ITERS = 20;
+    constexpr int BENCH_ITERS = 200;
+
+    for (int i = 0; i < WARMUP_ITERS; ++i) {
+        forward_func(
+            d_packed_qkv,
+            d_q,
+            d_k,
+            d_v,
+            batch_size,
+            seq_len,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            0);
+    }
+
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    cudaEvent_t start;
+    cudaEvent_t stop;
+
+    CHECK_CUDA(cudaEventCreate(&start));
+    CHECK_CUDA(cudaEventCreate(&stop));
+
+    CHECK_CUDA(cudaEventRecord(start));
+
+    for (int i = 0; i < BENCH_ITERS; ++i) {
+        forward_func(
+            d_packed_qkv,
+            d_q,
+            d_k,
+            d_v,
+            batch_size,
+            seq_len,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            0);
+    }
+
+    CHECK_CUDA(cudaEventRecord(stop));
+    CHECK_CUDA(cudaEventSynchronize(stop));
+
+    float total_ms = 0.0f;
+    CHECK_CUDA(cudaEventElapsedTime(&total_ms, start, stop));
+
+    CHECK_CUDA(cudaMemcpy(
+        h_q_output.data(),
+        d_q,
+        q_bytes,
+        cudaMemcpyDeviceToHost));
+
+    CHECK_CUDA(cudaMemcpy(
+        h_k_output.data(),
+        d_k,
+        kv_bytes,
+        cudaMemcpyDeviceToHost));
+
+    CHECK_CUDA(cudaMemcpy(
+        h_v_output.data(),
+        d_v,
+        kv_bytes,
+        cudaMemcpyDeviceToHost));
+
+    float q_error =
+        compute_max_abs_error(h_q_output, h_q_reference);
+
+    float k_error =
+        compute_max_abs_error(h_k_output, h_k_reference);
+
+    float v_error =
+        compute_max_abs_error(h_v_output, h_v_reference);
+
+    float max_error =
+        std::max(q_error, std::max(k_error, v_error));
+
+    float avg_ms = total_ms / BENCH_ITERS;
+
+    // 每个元素从 packed QKV 读取一次，
+    // 再写入 Q / K / V 中对应的一个位置。
+    double logical_bytes =
+        static_cast<double>(packed_qkv_bytes) +
+        static_cast<double>(q_bytes) +
+        static_cast<double>(kv_bytes) * 2.0;
+
+    double logical_bandwidth_gbs =
+        logical_bytes / (avg_ms * 1e6);
+
+    CHECK_CUDA(cudaEventDestroy(start));
+    CHECK_CUDA(cudaEventDestroy(stop));
+
+    return {
+        avg_ms,
+        logical_bandwidth_gbs,
+        q_error,
+        k_error,
+        v_error,
+        max_error
+    };
+}
+
+static void print_result_row(
+    const std::string& name,
+    const BenchmarkResult& result) {
+
+    std::cout
+        << std::left
+        << std::setw(18) << name
+        << std::setw(16) << result.avg_ms
+        << std::setw(18) << result.logical_bandwidth_gbs
+        << std::setw(16) << result.q_error
+        << std::setw(16) << result.k_error
+        << std::setw(16) << result.v_error
+        << (result.max_error == 0.0f ? "PASS" : "FAIL")
+        << "\n";
+}
+
 int main(int argc, char** argv) {
-    // LLaMA 类 GQA 配置：
-    // hidden_size = 32 * 128 = 4096
-    // Q heads = 32
-    // KV heads = 8
     int batch_size = 1;
     int seq_len = 128;
     int num_q_heads = 32;
@@ -129,8 +292,7 @@ int main(int argc, char** argv) {
 
     if (num_q_heads % num_kv_heads != 0) {
         std::cerr
-            << "num_q_heads must be divisible by num_kv_heads "
-            << "for GQA / MHA layout.\n";
+            << "num_q_heads must be divisible by num_kv_heads.\n";
         return EXIT_FAILURE;
     }
 
@@ -139,6 +301,9 @@ int main(int argc, char** argv) {
 
     const int q_heads_per_kv_head =
         num_q_heads / num_kv_heads;
+
+    const bool float4_enabled =
+        (head_dim % 4 == 0);
 
     const size_t packed_qkv_elements =
         static_cast<size_t>(batch_size) *
@@ -170,7 +335,7 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop;
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
 
-    std::cout << "=== Attention Layout Transform v1 ===\n";
+    std::cout << "=== Attention Layout Transform Benchmark ===\n";
     std::cout << "GPU             : " << prop.name << "\n";
     std::cout << "batch_size      : " << batch_size << "\n";
     std::cout << "seq_len         : " << seq_len << "\n";
@@ -179,23 +344,9 @@ int main(int argc, char** argv) {
     std::cout << "head_dim        : " << head_dim << "\n";
     std::cout << "q_per_kv_head   : " << q_heads_per_kv_head << "\n";
     std::cout << "packed_heads    : " << total_packed_heads << "\n";
-    std::cout << "packed QKV shape: ["
-              << batch_size << ", "
-              << seq_len << ", "
-              << total_packed_heads << ", "
-              << head_dim << "]\n";
-
-    std::cout << "Q shape         : ["
-              << batch_size << ", "
-              << num_q_heads << ", "
-              << seq_len << ", "
-              << head_dim << "]\n";
-
-    std::cout << "K/V shape       : ["
-              << batch_size << ", "
-              << num_kv_heads << ", "
-              << seq_len << ", "
-              << head_dim << "]\n\n";
+    std::cout << "float4 path     : "
+              << (float4_enabled ? "enabled" : "disabled")
+              << "\n\n";
 
     std::vector<float> h_packed_qkv(packed_qkv_elements);
 
@@ -207,17 +358,12 @@ int main(int argc, char** argv) {
     std::vector<float> h_k_output(kv_elements, 0.0f);
     std::vector<float> h_v_output(kv_elements, 0.0f);
 
-    // 每个元素都是唯一确定的值，便于检查 Q/K/V 是否拆分正确。
     for (size_t i = 0; i < packed_qkv_elements; ++i) {
         int value = static_cast<int>(i % 10007) - 5003;
-        h_packed_qkv[i] = static_cast<float>(value) * 0.001f;
+        h_packed_qkv[i] =
+            static_cast<float>(value) * 0.001f;
     }
 
-    // CPU Reference:
-    // packed [B, S, Hq + 2Hkv, D]
-    //      -> Q [B, Hq, S, D]
-    //      -> K [B, Hkv, S, D]
-    //      -> V [B, Hkv, S, D]
     for (int b = 0; b < batch_size; ++b) {
         for (int s = 0; s < seq_len; ++s) {
             for (int h = 0; h < num_q_heads; ++h) {
@@ -300,114 +446,97 @@ int main(int argc, char** argv) {
         packed_qkv_bytes,
         cudaMemcpyHostToDevice));
 
-    constexpr int WARMUP_ITERS = 20;
-    constexpr int BENCH_ITERS = 200;
-
-    for (int i = 0; i < WARMUP_ITERS; ++i) {
-        attn_layout_transform_forward(
-            d_packed_qkv,
-            d_q,
-            d_k,
-            d_v,
-            batch_size,
-            seq_len,
-            num_q_heads,
-            num_kv_heads,
-            head_dim,
-            0);
-    }
-
-    CHECK_CUDA(cudaDeviceSynchronize());
-
-    cudaEvent_t start;
-    cudaEvent_t stop;
-
-    CHECK_CUDA(cudaEventCreate(&start));
-    CHECK_CUDA(cudaEventCreate(&stop));
-
-    CHECK_CUDA(cudaEventRecord(start));
-
-    for (int i = 0; i < BENCH_ITERS; ++i) {
-        attn_layout_transform_forward(
-            d_packed_qkv,
-            d_q,
-            d_k,
-            d_v,
-            batch_size,
-            seq_len,
-            num_q_heads,
-            num_kv_heads,
-            head_dim,
-            0);
-    }
-
-    CHECK_CUDA(cudaEventRecord(stop));
-    CHECK_CUDA(cudaEventSynchronize(stop));
-
-    float total_ms = 0.0f;
-    CHECK_CUDA(cudaEventElapsedTime(&total_ms, start, stop));
-
-    const float avg_ms = total_ms / BENCH_ITERS;
-
-    CHECK_CUDA(cudaMemcpy(
-        h_q_output.data(),
+    BenchmarkResult naive_result = benchmark_kernel(
+        attn_layout_transform_naive_forward,
+        d_packed_qkv,
         d_q,
-        q_bytes,
-        cudaMemcpyDeviceToHost));
-
-    CHECK_CUDA(cudaMemcpy(
-        h_k_output.data(),
         d_k,
-        kv_bytes,
-        cudaMemcpyDeviceToHost));
-
-    CHECK_CUDA(cudaMemcpy(
-        h_v_output.data(),
         d_v,
+        batch_size,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        packed_qkv_bytes,
+        q_bytes,
         kv_bytes,
-        cudaMemcpyDeviceToHost));
+        h_q_reference,
+        h_k_reference,
+        h_v_reference,
+        h_q_output,
+        h_k_output,
+        h_v_output);
 
-    float q_error = max_abs_error(h_q_output, h_q_reference);
-    float k_error = max_abs_error(h_k_output, h_k_reference);
-    float v_error = max_abs_error(h_v_output, h_v_reference);
+    BenchmarkResult float4_result{};
 
-    float total_max_abs_error =
-        std::max(q_error, std::max(k_error, v_error));
-
-    // 每个元素读取一次 packed QKV，并写入一次 Q/K/V。
-    double logical_bytes =
-        static_cast<double>(packed_qkv_bytes) +
-        static_cast<double>(q_bytes) +
-        static_cast<double>(kv_bytes) * 2.0;
-
-    double logical_bandwidth_gbs =
-        logical_bytes / (avg_ms * 1e6);
+    if (float4_enabled) {
+        float4_result = benchmark_kernel(
+            attn_layout_transform_float4_forward,
+            d_packed_qkv,
+            d_q,
+            d_k,
+            d_v,
+            batch_size,
+            seq_len,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            packed_qkv_bytes,
+            q_bytes,
+            kv_bytes,
+            h_q_reference,
+            h_k_reference,
+            h_v_reference,
+            h_q_output,
+            h_k_output,
+            h_v_output);
+    }
 
     std::cout << std::fixed << std::setprecision(4);
 
     std::cout << "=== Result ===\n";
-    std::cout << "avg latency      : " << avg_ms << " ms\n";
-    std::cout << "logical BW        : "
-              << logical_bandwidth_gbs << " GB/s\n";
-    std::cout << "Q max abs error  : " << q_error << "\n";
-    std::cout << "K max abs error  : " << k_error << "\n";
-    std::cout << "V max abs error  : " << v_error << "\n";
-    std::cout << "max abs error    : "
-              << total_max_abs_error << "\n";
 
-    std::cout << "status           : "
-              << (total_max_abs_error == 0.0f ? "PASS" : "FAIL")
-              << "\n";
+    std::cout
+        << std::left
+        << std::setw(18) << "kernel"
+        << std::setw(16) << "latency(ms)"
+        << std::setw(18) << "logical BW(GB/s)"
+        << std::setw(16) << "Q error"
+        << std::setw(16) << "K error"
+        << std::setw(16) << "V error"
+        << "status\n";
 
-    CHECK_CUDA(cudaEventDestroy(start));
-    CHECK_CUDA(cudaEventDestroy(stop));
+    print_result_row("naive", naive_result);
+
+    if (float4_enabled) {
+        print_result_row("float4", float4_result);
+    } else {
+        std::cout
+            << std::left
+            << std::setw(18) << "float4"
+            << "N/A (head_dim % 4 != 0)\n";
+    }
+
+    std::cout << "\n=== Speedup vs Naive ===\n";
+
+    if (float4_enabled) {
+        std::cout << "float4 : "
+                  << naive_result.avg_ms / float4_result.avg_ms
+                  << "x\n";
+    }
 
     CHECK_CUDA(cudaFree(d_packed_qkv));
     CHECK_CUDA(cudaFree(d_q));
     CHECK_CUDA(cudaFree(d_k));
     CHECK_CUDA(cudaFree(d_v));
 
-    return total_max_abs_error == 0.0f
-        ? EXIT_SUCCESS
-        : EXIT_FAILURE;
+    bool pass =
+        (naive_result.max_error == 0.0f);
+
+    if (float4_enabled) {
+        pass = pass &&
+               (float4_result.max_error == 0.0f);
+    }
+
+    return pass ? EXIT_SUCCESS : EXIT_FAILURE;
 }
